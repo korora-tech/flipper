@@ -14,7 +14,9 @@ serde-saphyr = "2"
 url = "2"
 freedesktop-icons = "0.4"
 libc = "0.2"
+wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
+raw-window-handle = "0.6"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [profile.release]

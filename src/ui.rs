@@ -11,8 +11,10 @@ use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOpti
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::activation::Activation;
 use crate::browsers::BrowserProfile;
 use crate::config::{self, Config, Layers, Rule, RuleAction, Theme};
+use crate::launch::Focus;
 use crate::{app_path, config_io, launch, urls::PreparedUrl};
 
 actions!(
@@ -244,6 +246,8 @@ struct PickerView {
     warning: Option<String>,
     /// Drawn as a layer-shell overlay covering the output, with room to dim.
     fills_output: bool,
+    /// Asks for the tokens that let an opened browser take focus (Wayland).
+    activation: Option<Activation>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -285,6 +289,7 @@ impl PickerView {
             status: warning.clone(),
             warning,
             fills_output,
+            activation: Activation::new(window),
             _subscriptions: subscriptions,
         }
     }
@@ -308,24 +313,34 @@ impl PickerView {
             .collect()
     }
 
-    fn open_at(&mut self, visible_index: usize, cx: &mut Context<Self>) {
+    fn open_at(&mut self, visible_index: usize, focus: bool, cx: &mut Context<Self>) {
         let profiles = self.visible_profiles();
         let Some(index) = profiles.get(visible_index).copied() else {
             return;
         };
-        self.open_profile(index, cx);
+        self.open_profile(index, focus, cx);
     }
 
-    fn open_profile(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(profile) = self.profiles.get(index) else {
+    /// Focus for a launch: a fresh token when the browser should take focus.
+    fn focus(&mut self, take: bool) -> Focus {
+        take.then(|| self.activation.as_mut()?.token())
+            .flatten()
+            .map_or(Focus::Leave, Focus::Take)
+    }
+
+    fn open_profile(&mut self, index: usize, focus: bool, cx: &mut Context<Self>) {
+        if index >= self.profiles.len() {
             return;
-        };
+        }
         let Some(url) = self.prepared.as_ref() else {
             self.status = Some("Paste a link first, then press Enter.".into());
             cx.notify();
             return;
         };
-        match launch::launch(profile, url.effective.as_str()) {
+        let url = url.effective.clone();
+        let focus = self.focus(focus);
+        let profile = &self.profiles[index];
+        match launch::launch(profile, url.as_str(), focus) {
             Ok(()) => cx.quit(),
             Err(error) => {
                 self.status = Some(format!(
@@ -359,7 +374,7 @@ impl PickerView {
                 Err(_) => {}
             }
         }
-        self.open_at(self.selected, cx);
+        self.open_at(self.selected, true, cx);
     }
 
     /// The rule that Always or Always ask would save for this link.
@@ -426,7 +441,7 @@ impl PickerView {
                     format!("Picker exception saved{local} for this domain.")
                 });
                 if action == RuleAction::Open {
-                    self.open_profile(index, cx);
+                    self.open_profile(index, true, cx);
                     return;
                 }
             }
@@ -479,7 +494,9 @@ impl PickerView {
         check
             .query_pairs_mut()
             .append_pair("url", url.effective.as_str());
-        match launch::launch(profile, check.as_str()) {
+        let profile = profile.clone();
+        let focus = self.focus(true);
+        match launch::launch(&profile, check.as_str(), focus) {
             Ok(()) => cx.quit(),
             Err(error) => self.status = Some(format!("Could not open the report: {error}")),
         }
@@ -520,41 +537,75 @@ impl PickerView {
         cx.notify();
     }
 
-    fn select_number(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Digits open a profile and focus its browser; with Shift held the
+    /// browser opens without taking focus.
+    fn select_number(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.visible_profiles().len() {
-            self.open_at(index, cx);
+            self.open_at(index, !window.modifiers().shift, cx);
         }
     }
 
-    fn select_one(&mut self, _: &SelectOne, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(0, cx);
+    /// Shift+digit types a symbol (`!` for Shift+1 on a US layout), so it
+    /// matches no digit binding. The digit is read from the key's position
+    /// on Wayland, or from the US layout's symbols elsewhere.
+    fn open_shifted_digit(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = window.modifiers();
+        let key = event.keystroke.key.as_str();
+        if !modifiers.shift
+            || modifiers.alt
+            || modifiers.platform
+            || !(self.query.is_empty() || modifiers.control)
+            || key.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return;
+        }
+        let digit = match self.activation.as_mut() {
+            Some(activation) => activation.last_digit(),
+            None => us_shifted_digit(key),
+        };
+        let Some(index) = digit else {
+            return;
+        };
+        cx.stop_propagation();
+        if index < self.visible_profiles().len() {
+            self.open_at(index, false, cx);
+        }
     }
-    fn select_two(&mut self, _: &SelectTwo, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(1, cx);
+
+    fn select_one(&mut self, _: &SelectOne, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(0, window, cx);
     }
-    fn select_three(&mut self, _: &SelectThree, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(2, cx);
+    fn select_two(&mut self, _: &SelectTwo, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(1, window, cx);
     }
-    fn select_four(&mut self, _: &SelectFour, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(3, cx);
+    fn select_three(&mut self, _: &SelectThree, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(2, window, cx);
     }
-    fn select_five(&mut self, _: &SelectFive, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(4, cx);
+    fn select_four(&mut self, _: &SelectFour, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(3, window, cx);
     }
-    fn select_six(&mut self, _: &SelectSix, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(5, cx);
+    fn select_five(&mut self, _: &SelectFive, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(4, window, cx);
     }
-    fn select_seven(&mut self, _: &SelectSeven, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(6, cx);
+    fn select_six(&mut self, _: &SelectSix, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(5, window, cx);
     }
-    fn select_eight(&mut self, _: &SelectEight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(7, cx);
+    fn select_seven(&mut self, _: &SelectSeven, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(6, window, cx);
     }
-    fn select_nine(&mut self, _: &SelectNine, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(8, cx);
+    fn select_eight(&mut self, _: &SelectEight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(7, window, cx);
     }
-    fn select_zero(&mut self, _: &SelectZero, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_number(9, cx);
+    fn select_nine(&mut self, _: &SelectNine, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(8, window, cx);
+    }
+    fn select_zero(&mut self, _: &SelectZero, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_number(9, window, cx);
     }
 
     fn profile_row(
@@ -609,7 +660,7 @@ impl PickerView {
                 this.selected = visible_index;
                 cx.notify();
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_profile(profile_index, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_profile(profile_index, true, cx)))
             .child(icon)
             .child(
                 h_flex()
@@ -878,10 +929,9 @@ impl Render for PickerView {
         } else {
             "Ctrl+1–0"
         };
-        let hint = if self.prepared.is_some() && self.read_only {
-            format!("{open_keys} or Enter open · Ctrl+Enter copy Nix · Esc")
-        } else if self.prepared.is_some() {
-            format!("{open_keys} or Enter open · Ctrl+Enter always · Esc")
+        // Ctrl+Enter has the Always button, so the hint makes room for Shift.
+        let hint = if self.prepared.is_some() {
+            format!("{open_keys} open · +Shift: background · Esc")
         } else {
             "Paste a URL and press Enter, then choose a profile".into()
         };
@@ -930,6 +980,7 @@ impl Render for PickerView {
             .font_family(theme.font_family.clone())
             .text_color(theme.foreground)
             .key_context(context)
+            .capture_key_down(cx.listener(Self::open_shifted_digit))
             .on_action(cx.listener(Self::move_down))
             .on_action(cx.listener(Self::move_up))
             .on_action(cx.listener(Self::open_selected_action))
@@ -988,9 +1039,18 @@ fn shortcut_label(visible_index: usize, bare_digits: bool) -> Option<String> {
     })
 }
 
+/// The row a shifted digit opens on a US layout, where Shift+1 types `!`.
+fn us_shifted_digit(key: &str) -> Option<usize> {
+    ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"]
+        .iter()
+        .position(|symbol| *symbol == key)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{NUMBER_KEYS_CONTEXT, backdrop_colour, picker_window_size, shortcut_label};
+    use super::{
+        NUMBER_KEYS_CONTEXT, backdrop_colour, picker_window_size, shortcut_label, us_shifted_digit,
+    };
     use crate::config::Appearance;
     use gpui_kit::{KeyBindingContextPredicate, KeyContext, px};
 
@@ -1007,6 +1067,13 @@ mod tests {
         assert!(predicate.eval(&stack(&["Flipper number_keys", "Input"])));
         assert!(!predicate.eval(&stack(&["Flipper", "Input"])));
         assert!(!predicate.eval(&stack(&["Flipper number_keys"])));
+    }
+
+    #[test]
+    fn us_shifted_digits_map_to_rows() {
+        assert_eq!(us_shifted_digit("!"), Some(0));
+        assert_eq!(us_shifted_digit(")"), Some(9));
+        assert_eq!(us_shifted_digit("1"), None);
     }
 
     #[test]

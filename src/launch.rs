@@ -5,7 +5,28 @@ use std::process::{Command, Stdio};
 
 use crate::browsers::BrowserProfile;
 
-pub fn launch(profile: &BrowserProfile, url: &str) -> std::io::Result<()> {
+/// Whether the launched browser may take focus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    /// Pass this xdg-activation token, so the compositor focuses the browser.
+    Take(String),
+    /// Pass no token, so the browser opens without taking focus.
+    #[default]
+    Leave,
+}
+
+impl Focus {
+    /// Passes on the token Flipper was started with, if any, as when a rule
+    /// opens the link without showing the picker.
+    pub fn inherited() -> Self {
+        std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+            .map_or(Self::Leave, Self::Take)
+    }
+}
+
+pub fn launch(profile: &BrowserProfile, url: &str, focus: Focus) -> std::io::Result<()> {
     let handoff;
     let url = match profile.container {
         Some(container) => {
@@ -25,7 +46,7 @@ pub fn launch(profile: &BrowserProfile, url: &str) -> std::io::Result<()> {
     if !replaced {
         argv.push(url.to_owned());
     }
-    launch_argv(&argv)
+    spawn(&argv, focus)
 }
 
 /// The Flipper Firefox add-on handles `ext+flipper:` and opens the URL in the
@@ -39,6 +60,10 @@ fn container_url(container: u32, url: &str) -> String {
 }
 
 pub fn launch_argv(argv: &[String]) -> std::io::Result<()> {
+    spawn(argv, Focus::Leave)
+}
+
+fn spawn(argv: &[String], focus: Focus) -> std::io::Result<()> {
     let Some((program, args)) = argv.split_first() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -52,6 +77,13 @@ pub fn launch_argv(argv: &[String]) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Never hand on a token Flipper itself was started with.
+    command
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID");
+    if let Focus::Take(token) = focus {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
 
     // SAFETY: setsid is async-signal-safe and touches no Rust state.
     unsafe {

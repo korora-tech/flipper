@@ -1,3 +1,4 @@
+mod activation;
 mod app_path;
 mod browsers;
 mod config;
@@ -123,7 +124,11 @@ fn show(input: Option<&str>) -> Result<(), String> {
         match routing::decide(config, &profiles, url) {
             routing::Decision::Open { profile_id, .. } => {
                 match profiles.iter().find(|profile| profile.id == profile_id) {
-                    Some(profile) => match launch::launch(profile, url.effective.as_str()) {
+                    Some(profile) => match launch::launch(
+                        profile,
+                        url.effective.as_str(),
+                        launch::Focus::inherited(),
+                    ) {
                         Ok(()) => return Ok(()),
                         Err(error) => {
                             warning = Some(format!(
