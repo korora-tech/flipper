@@ -1607,10 +1607,12 @@ dependencies = [
  "freedesktop-icons",
  "gpui-kit",
  "libc",
+ "raw-window-handle",
  "serde",
  "serde-saphyr 2.0.0",
  "serde_json",
  "url",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
 ]
